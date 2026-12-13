@@ -33,8 +33,42 @@ pub(crate) struct Hooks {
     space_changed: Option<Instant>,
 }
 
+/// FLOW-21: a new portal asks for the focus at this interval until it has it.
+const OPEN_FOCUS_RETRY: Duration = Duration::from_millis(500);
+/// FLOW-21: after this time, a new portal does not ask again.
+const OPEN_FOCUS_LIMIT: Duration = Duration::from_secs(5);
+
+/// The focus requests of a new portal (FLOW-21). macOS does not activate
+/// Telescreen for a new window: an app that the user used before stays in front
+/// of the portal, and the portal never gets the focus.
+#[derive(Clone, Copy)]
+struct OpenFocus {
+    end: Instant,
+    next: Instant,
+}
+
+impl OpenFocus {
+    fn new(now: Instant) -> Self {
+        Self {
+            end: now + OPEN_FOCUS_LIMIT,
+            next: now,
+        }
+    }
+
+    /// True if the portal asks for the focus now.
+    fn due(&mut self, now: Instant) -> bool {
+        let due = now >= self.next && now < self.end;
+        if due {
+            self.next = now + OPEN_FOCUS_RETRY;
+        }
+        due
+    }
+}
+
 #[derive(Default)]
 struct PortalWindow {
+    /// Set from the creation until the first focus.
+    open_focus: Option<OpenFocus>,
     raised: bool,
     /// The portal was hidden at the last sync while forwarding (FLOW-26).
     hidden: bool,
@@ -198,7 +232,11 @@ impl Hooks {
     }
 
     pub(crate) fn portal_created(&mut self, portal: PortalId, _: &Arc<Window>) {
-        self.portals.insert(portal, PortalWindow::default());
+        let state = PortalWindow {
+            open_focus: Some(OpenFocus::new(Instant::now())),
+            ..PortalWindow::default()
+        };
+        self.portals.insert(portal, state);
         window::watch_space_changes();
     }
 
@@ -290,6 +328,7 @@ impl Hooks {
             state.focus_lost = Some(Instant::now());
         }
         if focused {
+            state.open_focus = None;
             state.reclaim = None;
             window::allow_only_roman_input(portal);
             if !state.raised && portal.fullscreen().is_some() {
@@ -317,6 +356,9 @@ impl Hooks {
             let Some(state) = self.portals.get_mut(id) else {
                 continue;
             };
+            if !any_focused && state.open_focus.as_mut().is_some_and(|open| open.due(now)) {
+                take.get_or_insert(*window);
+            }
             match state.reclaim {
                 Some(_) if any_focused => state.reclaim = None,
                 Some(at) if now.duration_since(at) >= SETTLE => {
@@ -367,4 +409,19 @@ pub(crate) fn describe() -> (
         MacDisplays.displays(),
         telescreen_platform_macos::capabilities(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flow21_a_new_portal_asks_for_the_focus_until_the_limit() {
+        let start = Instant::now();
+        let mut open = OpenFocus::new(start);
+        assert!(open.due(start));
+        assert!(!open.due(start + OPEN_FOCUS_RETRY / 2));
+        assert!(open.due(start + OPEN_FOCUS_RETRY));
+        assert!(!open.due(start + OPEN_FOCUS_LIMIT));
+    }
 }
